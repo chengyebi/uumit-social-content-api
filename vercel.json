@@ -1,0 +1,22 @@
+{
+  "version": 2,
+  "functions": {
+    "api/query.js": {
+      "maxDuration": 30
+    }
+  },
+  "routes": [
+    {
+      "src": "/health",
+      "dest": "/api/query.js"
+    },
+    {
+      "src": "/capability/query",
+      "dest": "/api/query.js"
+    },
+    {
+      "src": "/api/query",
+      "dest": "/api/query.js"
+    }
+  ]
+}
