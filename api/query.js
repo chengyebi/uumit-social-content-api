@@ -1,4 +1,29 @@
+import crypto from 'node:crypto';
+
 const MAX_TEXT = 600;
+const MAX_BODY_BYTES = 32 * 1024;
+const SIGNATURE_TOLERANCE_MS = 5 * 60 * 1000;
+const ALLOWED_INPUT_KEYS = new Set([
+  'product',
+  'product_name',
+  'service',
+  'topic',
+  'audience',
+  'target_audience',
+  'user_group',
+  'positioning',
+  'account_positioning',
+  'style',
+  'tone',
+  'goal',
+  'content_goal',
+  'selling_points',
+  'features',
+  'highlights',
+  'constraints',
+  'forbidden',
+  'boundaries'
+]);
 
 const STYLE_WORDS = {
   professional: ['专业可信', '逻辑清晰', '方法论'],
@@ -87,6 +112,7 @@ function listFrom(value) {
 
 function normalizeInput(body) {
   const input = body?.input && typeof body.input === 'object' ? body.input : body || {};
+  rejectUnknownInputKeys(input);
   const product = cleanText(input.product || input.product_name || input.service || input.topic, '你的产品或服务');
   const audience = cleanText(input.audience || input.target_audience || input.user_group, '目标用户');
   const positioning = cleanText(input.positioning || input.account_positioning, '专业可信的内容账号');
@@ -103,6 +129,16 @@ function normalizeInput(body) {
     sellingPoints: sellingPoints.length ? sellingPoints : ['节省时间', '降低试错成本', '让结果更可执行'],
     constraints
   };
+}
+
+function rejectUnknownInputKeys(input) {
+  for (const key of Object.keys(input || {})) {
+    if (!ALLOWED_INPUT_KEYS.has(key)) {
+      const error = new Error(`unknown_input_field:${key}`);
+      error.statusCode = 400;
+      throw error;
+    }
+  }
 }
 
 function chooseStyleLabels(style) {
@@ -162,16 +198,87 @@ export function generateContentPlan(rawBody) {
 
 async function readJson(req) {
   const chunks = [];
+  let total = 0;
   for await (const chunk of req) chunks.push(chunk);
+  for (const chunk of chunks) {
+    total += chunk.length;
+    if (total > MAX_BODY_BYTES) {
+      const error = new Error('payload_too_large');
+      error.statusCode = 413;
+      throw error;
+    }
+  }
   const raw = Buffer.concat(chunks).toString('utf8').trim();
-  if (!raw) return {};
-  return JSON.parse(raw);
+  if (!raw) return { raw: '', body: {} };
+  return { raw, body: JSON.parse(raw) };
 }
 
 function sendJson(res, statusCode, payload) {
   res.statusCode = statusCode;
   res.setHeader('content-type', 'application/json; charset=utf-8');
   res.end(JSON.stringify(payload));
+}
+
+function getHeader(req, name) {
+  const value = req.headers[name.toLowerCase()];
+  return Array.isArray(value) ? value[0] : value;
+}
+
+function normalizeSignature(value) {
+  return String(value || '').replace(/^sha256=/i, '').replace(/^v1=/i, '').trim();
+}
+
+function timingSafeEqualText(left, right) {
+  const a = Buffer.from(String(left));
+  const b = Buffer.from(String(right));
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function hmac(secret, value, encoding) {
+  return crypto.createHmac('sha256', secret).update(value).digest(encoding);
+}
+
+function verifyCallbackSignature(req, rawBody) {
+  const secret = process.env.UUMIT_CALLBACK_SECRET;
+  if (!secret) return { ok: true, mode: 'disabled' };
+
+  const signature = normalizeSignature(getHeader(req, 'x-uuagent-signature'));
+  const timestamp = String(getHeader(req, 'x-uuagent-timestamp') || '');
+  const requestId = String(getHeader(req, 'x-uuagent-request-id') || '');
+  if (!signature || !timestamp || !requestId) {
+    return { ok: false, error: 'missing_callback_signature_headers' };
+  }
+
+  const timestampMs = Number(timestamp.length === 10 ? `${timestamp}000` : timestamp);
+  if (!Number.isFinite(timestampMs) || Math.abs(Date.now() - timestampMs) > SIGNATURE_TOLERANCE_MS) {
+    return { ok: false, error: 'stale_callback_timestamp' };
+  }
+
+  const bases = [
+    rawBody,
+    `${timestamp}.${rawBody}`,
+    `${timestamp}.${requestId}.${rawBody}`,
+    `${requestId}.${timestamp}.${rawBody}`
+  ];
+  const expected = bases.flatMap((base) => [
+    hmac(secret, base, 'hex'),
+    hmac(secret, base, 'base64')
+  ]);
+  const ok = expected.some((candidate) => timingSafeEqualText(candidate, signature));
+  return ok ? { ok: true, mode: 'verified', requestId } : { ok: false, error: 'invalid_callback_signature' };
+}
+
+function logInvocation(req, body, result) {
+  const input = body?.input && typeof body.input === 'object' ? body.input : body || {};
+  console.log(JSON.stringify({
+    event: 'capability.invoke',
+    request_id: getHeader(req, 'x-uuagent-request-id') || input.idempotency_key || body?.idempotency_key || null,
+    capability_id: body?.capability_id || null,
+    transaction_id: body?.transaction_id || null,
+    product: cleanText(input.product || input.product_name || input.service || input.topic, ''),
+    audience: cleanText(input.audience || input.target_audience || input.user_group, ''),
+    items_count: result.items.length
+  }));
 }
 
 export async function handleRequest(req, res) {
@@ -199,14 +306,30 @@ export async function handleRequest(req, res) {
   }
 
   let body;
+  let raw;
   try {
-    body = await readJson(req);
-  } catch {
-    sendJson(res, 400, { ok: false, error: 'invalid_json' });
+    const parsed = await readJson(req);
+    raw = parsed.raw;
+    body = parsed.body;
+  } catch (error) {
+    sendJson(res, error.statusCode || 400, { ok: false, error: error.message === 'payload_too_large' ? error.message : 'invalid_json' });
     return;
   }
 
-  const plan = generateContentPlan(body);
+  const verification = verifyCallbackSignature(req, raw);
+  if (!verification.ok) {
+    sendJson(res, 401, { ok: false, error: verification.error });
+    return;
+  }
+
+  let plan;
+  try {
+    plan = generateContentPlan(body);
+  } catch (error) {
+    sendJson(res, error.statusCode || 400, { ok: false, error: error.message });
+    return;
+  }
+  logInvocation(req, body, plan);
   sendJson(res, 200, {
     ok: true,
     result_payload: {
